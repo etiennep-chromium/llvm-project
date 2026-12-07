@@ -257,3 +257,20 @@ std::string_view moved_after_explicit_object(Sink &sink) {
   sink.take(std::move(s)); // expected-note {{potentially moved here}}
   return v;                // expected-note {{returned here}}
 }
+
+struct CaptureBase {
+  void add(this CaptureBase &self,
+           std::string_view sv [[clang::lifetime_capture_by(self)]]);
+};
+struct CaptureDerived : CaptureBase {};
+
+void use(const CaptureDerived &);
+
+void capture_inherited_explicit_object() {
+  CaptureDerived d;
+  {
+    std::string local;
+    d.add(local); // expected-warning {{local variable 'local' does not live long enough}}
+  }               // expected-note {{destroyed here}}
+  use(d);         // expected-note {{later used here}}
+}

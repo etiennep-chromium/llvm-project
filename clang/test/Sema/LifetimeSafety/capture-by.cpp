@@ -780,3 +780,162 @@ void test() {
 }
 
 } // namespace GH121391
+
+// ****************************************************************************
+// Derived-to-base and qualification conversions on capturer argument
+// ****************************************************************************
+namespace derived_and_const_capture {
+struct Other {
+  int pad = 0;
+};
+
+struct Base {
+  void add(std::string_view sv [[clang::lifetime_capture_by_this]]);
+  void addConst(std::string_view sv [[clang::lifetime_capture_by_this]]) const;
+  void useBase() const;
+
+  void captureConstViaThis() {
+    std::string local;
+    addConst(local); // cfg-warning {{local variable 'local' does not live long enough}}
+  }                  // cfg-note {{destroyed here}} cfg-note {{later used here}}
+};
+
+struct Derived : Base {
+  void captureViaThis() {
+    std::string local;
+    add(local); // cfg-warning {{local variable 'local' does not live long enough}}
+  }             // cfg-note {{destroyed here}} cfg-note {{later used here}}
+
+  void captureConstViaThis() {
+    std::string local;
+    addConst(local); // cfg-warning {{local variable 'local' does not live long enough}}
+  }                  // cfg-note {{destroyed here}} cfg-note {{later used here}}
+};
+
+struct DerivedWithOwn : Base {
+  void addOwn(std::string_view sv [[clang::lifetime_capture_by_this]]);
+};
+
+struct GrandDerived : Derived {};
+struct MultiDerived : Other, Base {};
+struct VirtualDerived : virtual Base {};
+
+void freeAdd(std::string_view sv [[clang::lifetime_capture_by(b)]], Base &b);
+void freeAddConst(std::string_view sv [[clang::lifetime_capture_by(b)]],
+                  const Base &b);
+void freeAddByVal(std::string_view sv [[clang::lifetime_capture_by(b)]],
+                  Base b);
+
+void inherited_capture() {
+  Derived d;
+  {
+    std::string local;
+    d.add(local); // cfg-warning {{local variable 'local' does not live long enough}}
+  }               // cfg-note {{destroyed here}}
+  use(d);         // cfg-note {{later used here}}
+}
+
+void inherited_capture_use_base() {
+  Derived d;
+  {
+    std::string local;
+    d.add(local); // cfg-warning {{local variable 'local' does not live long enough}}
+  }               // cfg-note {{destroyed here}}
+  d.useBase();    // cfg-note {{later used here}}
+}
+
+void inherited_capture_temp() {
+  Derived d;
+  d.add(std::string()); // expected-warning {{object whose reference is captured by 'd' will be destroyed at the end of the full-expression}} \
+                        // cfg-warning {{temporary object does not live long enough}} \
+                        // cfg-note {{destroyed here}}
+  use(d);               // cfg-note {{later used here}}
+}
+
+void inherited_capture_registered_derived() {
+  DerivedWithOwn d;
+  {
+    std::string local;
+    d.add(local); // cfg-warning {{local variable 'local' does not live long enough}}
+  }               // cfg-note {{destroyed here}}
+  use(d);         // cfg-note {{later used here}}
+}
+
+void multi_level_and_virtual_inheritance() {
+  GrandDerived gd;
+  MultiDerived md;
+  VirtualDerived vd;
+  {
+    std::string s1, s2, s3;
+    gd.add(s1); // cfg-warning {{local variable 's1' does not live long enough}}
+    md.add(s2); // cfg-warning {{local variable 's2' does not live long enough}}
+    vd.add(s3); // cfg-warning {{local variable 's3' does not live long enough}}
+  }             // cfg-note 3 {{destroyed here}}
+  use(gd);      // cfg-note {{later used here}}
+  use(md);      // cfg-note {{later used here}}
+  use(vd);      // cfg-note {{later used here}}
+}
+
+void const_method_on_non_const() {
+  Base b;
+  Derived d;
+  {
+    std::string s1, s2;
+    b.addConst(s1); // cfg-warning {{local variable 's1' does not live long enough}}
+    d.addConst(s2); // cfg-warning {{local variable 's2' does not live long enough}}
+  }                 // cfg-note 2 {{destroyed here}}
+  use(b);           // cfg-note {{later used here}}
+  use(d);           // cfg-note {{later used here}}
+}
+
+Derived global_d; // cfg-note {{this global dangles}}
+void global_escape() {
+  std::string local;
+  global_d.add(local); // cfg-warning {{stack memory associated with local variable 'local' escapes to the global variable 'global_d' which will dangle}}
+}
+
+void ref_param_use(Derived &out) {
+  {
+    std::string local;
+    out.add(local); // cfg-warning {{local variable 'local' does not live long enough}}
+  }                 // cfg-note {{destroyed here}}
+  use(out);         // cfg-note {{later used here}}
+}
+
+void free_func_and_explicit_casts() {
+  Derived d1, d2, d3;
+  const Base cb;
+  {
+    std::string s1, s2, s3, s4;
+    freeAdd(s1, d1);                     // cfg-warning {{local variable 's1' does not live long enough}}
+    freeAddConst(s2, d2);                // cfg-warning {{local variable 's2' does not live long enough}}
+    static_cast<Base &>(d3).add(s3);     // cfg-warning {{local variable 's3' does not live long enough}}
+    const_cast<Base &>(cb).add(s4);      // cfg-warning {{local variable 's4' does not live long enough}}
+  }                                      // cfg-note 4 {{destroyed here}}
+  use(d1);                               // cfg-note {{later used here}}
+  use(d2);                               // cfg-note {{later used here}}
+  use(d3);                               // cfg-note {{later used here}}
+  use(cb);                               // cfg-note {{later used here}}
+}
+
+void safe_cases() {
+  std::string outer;
+  Derived d;
+  d.add(outer);
+  d.addConst(outer);
+  use(d);
+
+  // Slicing by-value parameter copies into a temporary Base, not `d`.
+  Derived d_slice;
+  {
+    std::string local;
+    freeAddByVal(local, d_slice);
+  }
+  use(d_slice);
+}
+
+template <typename T>
+struct DependentDerived : T {
+  void f(Base &b, std::string_view sv) { b.add(sv); }
+};
+} // namespace derived_and_const_capture

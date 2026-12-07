@@ -1163,6 +1163,17 @@ void FactsGenerator::handleLifetimeCaptureBy(const FunctionDecl *FD,
         continue;
       const Expr *CapturedByArg = Args[CapturingArgIdx];
       assert(CapturedByArg && "Capturer expression must be valid");
+      // Peel derived-to-base and qualification (no-op) casts so captures write
+      // into the underlying object's origin (or `this` for prvalue pointer
+      // casts) rather than the temporary one-way CastExpr origin node.
+      while (const auto *CE =
+                 dyn_cast<CastExpr>(CapturedByArg->IgnoreParens())) {
+        if (CE->getCastKind() != CK_DerivedToBase &&
+            CE->getCastKind() != CK_UncheckedDerivedToBase &&
+            CE->getCastKind() != CK_NoOp)
+          break;
+        CapturedByArg = CE->getSubExpr();
+      }
 
       OriginList *Dest = readValue(CapturedByArg);
       if (!Dest)

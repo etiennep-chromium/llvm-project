@@ -149,6 +149,22 @@ bool OriginManager::hasOrigins(QualType QT, bool IntrinsicOnly) const {
   const auto *RD = QT->getAsCXXRecordDecl();
   if (!RD)
     return false;
+  // A derived class inherits lifetime_capture_by annotations declared on its
+  // base classes (e.g. a base method with [[clang::lifetime_capture_by_this]]).
+  if (!IntrinsicOnly && !LifetimeAnnotatedOriginTypes.empty() &&
+      RD->hasDefinition()) {
+    bool HasAnnotatedBase = false;
+    RD->forallBases([&](const CXXRecordDecl *Base) {
+      if (LifetimeAnnotatedOriginTypes.contains(
+              AST.getCanonicalTagType(Base).getTypePtr())) {
+        HasAnnotatedBase = true;
+        return false;
+      }
+      return true;
+    });
+    if (HasAnnotatedBase)
+      return true;
+  }
   // Standard library callable wrappers (e.g., std::function) can propagate the
   // stored lambda's origins.
   if (isStdCallableWrapperType(RD))
