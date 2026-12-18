@@ -16,7 +16,6 @@
 //===----------------------------------------------------------------------===//
 
 #include "CoroInternal.h"
-#include "llvm/ADT/ScopeExit.h"
 #include "llvm/ADT/SmallString.h"
 #include "llvm/Analysis/StackLifetime.h"
 #include "llvm/IR/DIBuilder.h"
@@ -222,6 +221,12 @@ public:
   ///
   /// Side Effects: Because We sort the allocas, the order of allocas in the
   /// frame may be different with the order in the source code.
+  using AllocaSetType = SmallVector<AllocaInst *, 4>;
+
+  SmallVector<AllocaSetType, 4>
+  computeNonOverlappedAllocas(const Function &F, FrameDataInfo &FrameData,
+                              coro::Shape &Shape, bool OptimizeFrame);
+
   void addFieldForAllocas(const Function &F, FrameDataInfo &FrameData,
                           coro::Shape &Shape, bool OptimizeFrame);
 
@@ -321,25 +326,29 @@ void FrameTypeBuilder::addFieldForAllocas(const Function &F,
                                           FrameDataInfo &FrameData,
                                           coro::Shape &Shape,
                                           bool OptimizeFrame) {
-  using AllocaSetType = SmallVector<AllocaInst *, 4>;
-  SmallVector<AllocaSetType, 4> NonOverlapedAllocas;
+  auto NonOverlapedAllocas =
+      computeNonOverlappedAllocas(F, FrameData, Shape, OptimizeFrame);
+  for (const auto &AllocaList : NonOverlapedAllocas) {
+    auto *LargestAI = *AllocaList.begin();
+    FieldIDType Id = addFieldForAlloca(LargestAI);
+    for (auto *Alloca : AllocaList)
+      FrameData.setFieldIndex(Alloca, Id);
+  }
+}
 
-  // We need to add field for allocas at the end of this function.
-  llvm::scope_exit AddFieldForAllocasAtExit([&]() {
-    for (auto AllocaList : NonOverlapedAllocas) {
-      auto *LargestAI = *AllocaList.begin();
-      FieldIDType Id = addFieldForAlloca(LargestAI);
-      for (auto *Alloca : AllocaList)
-        FrameData.setFieldIndex(Alloca, Id);
-    }
-  });
+SmallVector<FrameTypeBuilder::AllocaSetType, 4>
+FrameTypeBuilder::computeNonOverlappedAllocas(const Function &F,
+                                              FrameDataInfo &FrameData,
+                                              coro::Shape &Shape,
+                                              bool OptimizeFrame) {
+  SmallVector<AllocaSetType, 4> NonOverlapedAllocas;
 
   if (!OptimizeFrame) {
     for (const auto &A : FrameData.Allocas) {
       AllocaInst *Alloca = A.Alloca;
       NonOverlapedAllocas.emplace_back(AllocaSetType(1, Alloca));
     }
-    return;
+    return NonOverlapedAllocas;
   }
 
   // Because there are paths from the lifetime.start to coro.end
@@ -444,6 +453,7 @@ void FrameTypeBuilder::addFieldForAllocas(const Function &F,
         dbgs() << "\t\t" << *Alloca << "\n";
     }
   });
+  return NonOverlapedAllocas;
 }
 
 void FrameTypeBuilder::finish() {
@@ -832,6 +842,113 @@ collectPromiseAliasesBeforeCB(const DominatorTree &DT,
   return Aliases;
 }
 
+// Collect instructions reachable along destroy paths (where `coro.suspend`
+// returns 1) in deterministic BFS + program order, stopping at `coro.end` or
+// `coro.suspend` barriers.
+static DenseMap<const Instruction *, unsigned>
+collectDestroyInstructionOrder(const coro::Shape &Shape) {
+  DenseMap<const Instruction *, unsigned> DestroyInstOrder;
+  SmallPtrSet<const BasicBlock *, 16> Visited;
+  SmallVector<const BasicBlock *, 16> Worklist;
+
+  auto Enqueue = [&](const BasicBlock *BB) {
+    if (BB && Visited.insert(BB).second)
+      Worklist.push_back(BB);
+  };
+
+  for (const AnyCoroSuspendInst *AnyS : Shape.CoroSuspends) {
+    const auto *S = dyn_cast<CoroSuspendInst>(AnyS);
+    if (!S)
+      continue;
+    for (const User *U : S->users()) {
+      if (const auto *SW = dyn_cast<SwitchInst>(U)) {
+        if (SW->getCondition() == S) {
+          auto *One = ConstantInt::get(cast<IntegerType>(S->getType()), 1);
+          Enqueue(SW->findCaseValue(One)->getCaseSuccessor());
+        }
+      } else if (const auto *IC = dyn_cast<ICmpInst>(U)) {
+        const ConstantInt *RHSC = nullptr;
+        CmpInst::Predicate Pred;
+        if (IC->getOperand(0) == S) {
+          RHSC = dyn_cast<ConstantInt>(IC->getOperand(1));
+          Pred = IC->getPredicate();
+        } else if (IC->getOperand(1) == S) {
+          RHSC = dyn_cast<ConstantInt>(IC->getOperand(0));
+          Pred = IC->getSwappedPredicate();
+        }
+        if (!RHSC)
+          continue;
+        APInt OneV(S->getType()->getIntegerBitWidth(), 1);
+        bool Taken = ICmpInst::compare(OneV, RHSC->getValue(), Pred);
+        for (const User *ICU : IC->users()) {
+          if (const auto *Br = dyn_cast<CondBrInst>(ICU)) {
+            if (Br->getCondition() == IC)
+              Enqueue(Taken ? Br->getSuccessor(0) : Br->getSuccessor(1));
+          }
+        }
+      }
+    }
+  }
+
+  unsigned NextOrder = 0;
+  for (size_t Idx = 0; Idx < Worklist.size(); ++Idx) {
+    const BasicBlock *BB = Worklist[Idx];
+    bool HitBarrier = false;
+    for (const Instruction &I : *BB) {
+      if (isa<AnyCoroEndInst>(I) || isa<AnyCoroSuspendInst>(I)) {
+        HitBarrier = true;
+        break;
+      }
+      DestroyInstOrder.try_emplace(&I, NextOrder++);
+    }
+    if (!HitBarrier) {
+      for (const BasicBlock *Succ : successors(BB))
+        Enqueue(Succ);
+    }
+  }
+  return DestroyInstOrder;
+}
+
+static unsigned getEarliestDestroyOrderForAlloca(
+    const AllocaInst *AI,
+    const DenseMap<const Instruction *, unsigned> &DestroyInstOrder) {
+  unsigned Best = ~0U;
+  SmallVector<const Value *, 8> PtrWork = {AI};
+  SmallPtrSet<const Value *, 8> Seen = {AI};
+  while (!PtrWork.empty()) {
+    const Value *V = PtrWork.pop_back_val();
+    for (const User *U : V->users()) {
+      const auto *I = dyn_cast<Instruction>(U);
+      if (!I || isa<LifetimeIntrinsic>(I))
+        continue;
+      if (isa<GetElementPtrInst>(I) || isa<BitCastInst>(I) ||
+          isa<AddrSpaceCastInst>(I)) {
+        if (Seen.insert(I).second)
+          PtrWork.push_back(I);
+        continue;
+      }
+      auto It = DestroyInstOrder.find(I);
+      if (It != DestroyInstOrder.end() && It->second < Best)
+        Best = It->second;
+    }
+  }
+  return Best;
+}
+
+static std::pair<Type *, MaybeAlign> getSpillFieldTypeAndAlign(const Value *V) {
+  Type *FieldType = V->getType();
+  MaybeAlign MA;
+  // For byval arguments, we need to store the pointed value in the frame,
+  // instead of the pointer itself.
+  if (const Argument *A = dyn_cast<Argument>(V)) {
+    if (A->hasByValAttr()) {
+      FieldType = A->getParamByValType();
+      MA = A->getParamAlign();
+    }
+  }
+  return {FieldType, MA};
+}
+
 // Build the coroutine frame type as a byte array.
 // The frame layout includes:
 //   - Resume function pointer at offset 0 (Switch ABI only)
@@ -869,22 +986,126 @@ static void buildFrameLayout(Function &F, const DominatorTree &DT,
       FrameData.setFieldIndex(
           PromiseAlloca, B.addFieldForAlloca(PromiseAlloca, /*header*/ true));
 
-    // Add a field to store the suspend index.  This doesn't need to
-    // be in the header.
     unsigned IndexBits = std::max(1U, Log2_64_Ceil(Shape.CoroSuspends.size()));
     Type *LegalTy =
         F.getDataLayout().getSmallestLegalIntType(F.getContext(), IndexBits);
     SwitchIndexType = LegalTy ? cast<IntegerType>(LegalTy)
                               : Type::getIntNTy(F.getContext(), IndexBits);
-
-    SwitchIndexFieldId = B.addField(SwitchIndexType, MaybeAlign());
   } else {
     assert(PromiseAlloca == nullptr && "lowering doesn't support promises");
   }
 
-  // Because multiple allocas may own the same field slot,
-  // we add allocas to field here.
-  B.addFieldForAllocas(F, FrameData, Shape, OptimizeFrame);
+  DenseSet<Value *> PinnedSpills;
+  if (Shape.ABI == coro::ABI::Switch && OptimizeFrame) {
+    // Pin the suspend index and any fields referenced along destroy paths in a
+    // canonical header prefix before resume-only fields. This keeps `.destroy`
+    // frame offsets invariant to resume-only state so linkers can fold
+    // identical `.destroy` clones via ICF, while `performOptimizedStructLayout`
+    // can still backfill padding gaps with resume-only fields.
+    SwitchIndexFieldId =
+        B.addField(SwitchIndexType, MaybeAlign(), /*IsHeader=*/true);
+
+    auto AllocaSets =
+        B.computeNonOverlappedAllocas(F, FrameData, Shape, OptimizeFrame);
+    auto DestroyInstOrder = collectDestroyInstructionOrder(Shape);
+
+    struct DestroyFieldItem {
+      bool IsAlloca = false;
+      Value *SpillVal = nullptr;
+      size_t AllocaSetIdx = 0;
+      uint64_t Size = 0;
+      Align Alignment;
+      unsigned Order = ~0U;
+    };
+    SmallVector<DestroyFieldItem, 16> DestroyItems;
+
+    for (size_t I = 0; I < AllocaSets.size(); ++I) {
+      unsigned Ord = ~0U;
+      for (const AllocaInst *AI : AllocaSets[I])
+        Ord = std::min(Ord,
+                       getEarliestDestroyOrderForAlloca(AI, DestroyInstOrder));
+      if (Ord == ~0U)
+        continue;
+      const AllocaInst *LargestAI = AllocaSets[I].front();
+      auto AllocSize = LargestAI->getAllocationSize(DL);
+      if (!AllocSize || !AllocSize->isFixed() ||
+          AllocSize->getFixedValue() == 0)
+        continue;
+      DestroyItems.push_back({/*IsAlloca=*/true, /*SpillVal=*/nullptr, I,
+                              AllocSize->getFixedValue(), LargestAI->getAlign(),
+                              Ord});
+    }
+
+    for (const auto &S : FrameData.Spills) {
+      Value *V = S.first;
+      unsigned Ord = ~0U;
+      for (const Instruction *U : S.second) {
+        auto It = DestroyInstOrder.find(U);
+        if (It != DestroyInstOrder.end() && It->second < Ord)
+          Ord = It->second;
+      }
+      if (Ord == ~0U)
+        continue;
+      auto [FieldType, MA] = getSpillFieldTypeAndAlign(V);
+      TypeSize AllocSize = DL.getTypeAllocSize(FieldType);
+      if (!AllocSize.isFixed() || AllocSize.getFixedValue() == 0)
+        continue;
+      Align FieldAlign = MA.value_or(DL.getABITypeAlign(FieldType));
+      DestroyItems.push_back({/*IsAlloca=*/false, V, /*AllocaSetIdx=*/0,
+                              AllocSize.getFixedValue(), FieldAlign, Ord});
+    }
+
+    // Place small (<= 4B) fields first so they pack cleanly into any trailing
+    // space after the suspend index, then sort by alignment, size, kind, and
+    // earliest destroy-path use order for a canonical layout.
+    llvm::stable_sort(DestroyItems,
+                      [](const DestroyFieldItem &L, const DestroyFieldItem &R) {
+                        bool LSmall = L.Size <= 4 && L.Alignment.value() <= 4;
+                        bool RSmall = R.Size <= 4 && R.Alignment.value() <= 4;
+                        if (LSmall != RSmall)
+                          return LSmall;
+                        if (L.Alignment != R.Alignment)
+                          return L.Alignment < R.Alignment;
+                        if (L.Size != R.Size)
+                          return L.Size < R.Size;
+                        if (L.IsAlloca != R.IsAlloca)
+                          return L.IsAlloca;
+                        return L.Order < R.Order;
+                      });
+
+    DenseSet<size_t> PinnedAllocaSets;
+    for (const auto &Item : DestroyItems) {
+      if (Item.IsAlloca) {
+        const auto &Set = AllocaSets[Item.AllocaSetIdx];
+        FieldIDType Id = B.addFieldForAlloca(Set.front(), /*IsHeader=*/true);
+        for (AllocaInst *AI : Set)
+          FrameData.setFieldIndex(AI, Id);
+        PinnedAllocaSets.insert(Item.AllocaSetIdx);
+      } else {
+        auto [FieldType, MA] = getSpillFieldTypeAndAlign(Item.SpillVal);
+        FieldIDType Id = B.addField(FieldType, MA, /*IsHeader=*/true,
+                                    /*IsSpillOfValue=*/true);
+        FrameData.setFieldIndex(Item.SpillVal, Id);
+        PinnedSpills.insert(Item.SpillVal);
+      }
+    }
+
+    // Add remaining resume-only allocas as flexible fields.
+    for (size_t I = 0; I < AllocaSets.size(); ++I) {
+      if (PinnedAllocaSets.contains(I))
+        continue;
+      const auto &Set = AllocaSets[I];
+      FieldIDType Id = B.addFieldForAlloca(Set.front());
+      for (AllocaInst *AI : Set)
+        FrameData.setFieldIndex(AI, Id);
+    }
+  } else {
+    if (Shape.ABI == coro::ABI::Switch)
+      SwitchIndexFieldId = B.addField(SwitchIndexType, MaybeAlign());
+    // Because multiple allocas may own the same field slot,
+    // we add allocas to field here.
+    B.addFieldForAllocas(F, FrameData, Shape, OptimizeFrame);
+  }
   // Add PromiseAlloca to Allocas list so that
   // 1. updateLayoutIndex could update its index after
   // `performOptimizedStructLayout`
@@ -894,18 +1115,11 @@ static void buildFrameLayout(Function &F, const DominatorTree &DT,
                                    collectPromiseAliasesBeforeCB(DT, Shape),
                                    hasAccessingPromiseBeforeCB(DT, Shape));
   }
-  // Create an entry for every spilled value.
+  // Create an entry for every remaining spilled value.
   for (auto &S : FrameData.Spills) {
-    Type *FieldType = S.first->getType();
-    MaybeAlign MA;
-    // For byval arguments, we need to store the pointed value in the frame,
-    // instead of the pointer itself.
-    if (const Argument *A = dyn_cast<Argument>(S.first)) {
-      if (A->hasByValAttr()) {
-        FieldType = A->getParamByValType();
-        MA = A->getParamAlign();
-      }
-    }
+    if (PinnedSpills.contains(S.first))
+      continue;
+    auto [FieldType, MA] = getSpillFieldTypeAndAlign(S.first);
     FieldIDType Id =
         B.addField(FieldType, MA, false /*header*/, true /*IsSpillOfValue*/);
     FrameData.setFieldIndex(S.first, Id);
